@@ -5,7 +5,7 @@
 // @supportURL   https://github.com/mr-asa/comfyui-workflows-tampermonkey/issues
 // @updateURL    https://raw.githubusercontent.com/mr-asa/comfyui-workflows-tampermonkey/main/ComfyUIWorkflows.user.js
 // @downloadURL  https://raw.githubusercontent.com/mr-asa/comfyui-workflows-tampermonkey/main/ComfyUIWorkflows.user.js
-// @version      0.2.7
+// @version      0.2.9
 // @icon         https://raw.githubusercontent.com/Comfy-Org/ComfyUI_frontend/main/public/assets/favicon.ico
 // @description  Find embedded ComfyUI workflows and prompts in web media, attachments, and code blocks.
 // @match        http://*/*
@@ -418,8 +418,8 @@ async function parsePng(buf) {
 const badgeCss = `
 .cuw-badge {
     position: absolute;
-    left: clamp(0px, calc(var(--cuw-x) - 12px), calc(100% - 24px));
-    top: clamp(0px, calc(var(--cuw-y) - 12px), calc(100% - 24px));
+    left: clamp(0px, calc(var(--cuw-x, 0%) - 12px), calc(100% - 24px));
+    top: clamp(0px, calc(var(--cuw-y, 0%) - 12px), calc(100% - 24px));
     z-index: 10; width: 24px; height: 24px; padding: 0; border: 0; border-radius: 6px;
     background: #141414e6; color: #6ee79b; font: 700 11px/24px system-ui; cursor: pointer;
 }
@@ -618,8 +618,10 @@ class ComfyUIWorkflow {
     }
 
     applyPosition() {
-        document.documentElement.style.setProperty("--cuw-x", `${this.settings.x * 100}%`);
-        document.documentElement.style.setProperty("--cuw-y", `${this.settings.y * 100}%`);
+        // A stylesheet rule, not an inline style: Discord rewrites <html style> and drops custom properties.
+        this.positionStyle ??= element("style");
+        if (!this.positionStyle.isConnected) (document.head || document.documentElement).append(this.positionStyle);
+        this.positionStyle.textContent = `:root { --cuw-x: ${this.settings.x * 100}%; --cuw-y: ${this.settings.y * 100}%; }`;
     }
 
     observeMedia(root) {
@@ -638,7 +640,7 @@ class ComfyUIWorkflow {
 
     scan() {
         const root = /^(?:(?:ptb|canary)\.)?discord\.com$/.test(location.hostname)
-            ? document.querySelector('[class*="messagesWrapper"]')
+            ? document.querySelector('[class*="messagesWrapper"], [data-list-id="chat-messages"], [class*="chatContent"], main, [role="main"]') ?? document.body
             : document.body;
         root?.querySelectorAll("img, video, audio, a[href]").forEach(el => this.scanMedia(el));
         root?.querySelectorAll("code").forEach(code => this.process(code, code.textContent, true));
