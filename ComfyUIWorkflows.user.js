@@ -5,7 +5,7 @@
 // @supportURL   https://github.com/mr-asa/comfyui-workflows-tampermonkey/issues
 // @updateURL    https://raw.githubusercontent.com/mr-asa/comfyui-workflows-tampermonkey/main/ComfyUIWorkflows.user.js
 // @downloadURL  https://raw.githubusercontent.com/mr-asa/comfyui-workflows-tampermonkey/main/ComfyUIWorkflows.user.js
-// @version      0.2.13
+// @version      0.2.14
 // @icon         https://raw.githubusercontent.com/Comfy-Org/ComfyUI_frontend/main/public/assets/favicon.ico
 // @description  Find embedded ComfyUI workflows and prompts in web media, attachments, and code blocks.
 // @match        http://*/*
@@ -458,6 +458,10 @@ GM_addStyle(`${badgeCss}
 .cuw-graph-details { margin-bottom: 8px; }
 .cuw-graph-details pre { max-height: 22vh; overflow: auto; margin: 6px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .cuw-graph.has-details { height: 55vh; }
+.cuw-menu .cuw-graph-preview { display: grid; width: 100%; gap: 6px; }
+.cuw-graph-preview .cuw-graph { height: 140px; pointer-events: none; }
+.cuw-graph-preview .cuw-graph text { display: none; }
+.cuw-graph-preview-caption { margin: 3px 0 6px; }
 .cuw-badge.cuw-media-badge { position: fixed; }
 .cuw-badge.cuw-media-badge[hidden] { display: none; }
 .cuw-dialog h2, .cuw-dialog h4 { margin: 0 0 8px; color: inherit; }
@@ -723,11 +727,17 @@ function renderWorkflowGraph(graph, subgraphs, details) {
     return svg;
 }
 
-function showWorkflowGraph(variant, filename) {
+const GRAPH_PREVIEW_CAPTION = "Click a note to read its full text. Click a dashed node to open its subgraph.";
+
+function workflowViewData(variant) {
     const saved = variant.workflow ? parseJson(variant.workflow) : null;
     const editorLayout = Array.isArray(saved?.nodes) && (saved.nodes.length || !variant.prompt);
     const workflow = editorLayout ? saved : layoutPrompt(parseJson(variant.prompt));
     const subgraphs = new Map((workflow.definitions?.subgraphs || []).filter(Boolean).map(sub => [String(sub.id), sub]));
+    return { workflow, editorLayout, subgraphs };
+}
+
+function showWorkflowGraph({ workflow, editorLayout, subgraphs }, filename) {
     const canvas = element("div");
     const details = element("section", { className: "cuw-graph-details", hidden: true });
     const info = element("span", { className: "cuw-note" });
@@ -1096,10 +1106,14 @@ class ComfyUIWorkflow {
         let base = filename.replace(/\.[a-z0-9]+$/i, "");
         try { base = decodeURIComponent(base); } catch { /* keep the encoded name */ }
         const menu = element("div", { className: "cuw-menu" });
-        const add = (label, action, icon) => menu.append(button(label, () => {
-            dialog.close();
-            Promise.resolve().then(action).catch(error => notify(error.message, { type: "error" }));
-        }, icon));
+        const add = (label, action, icon) => {
+            const control = button(label, () => {
+                dialog.close();
+                Promise.resolve().then(action).catch(error => notify(error.message, { type: "error" }));
+            }, icon);
+            menu.append(control);
+            return control;
+        };
         variants.forEach((variant, i) => {
             const suffix = variants.length > 1 ? ` #${i + 1}` : "";
             const file = variants.length > 1 ? `${base}_${i + 1}` : base;
@@ -1110,7 +1124,22 @@ class ComfyUIWorkflow {
                 add("Prompts" + suffix, () => this.showPrompts({ positive, negative, parameters: variant.parameters?.raw }, file), "prompts");
             }
             if (variant.prompt) add("Queue in ComfyUI" + suffix, () => this.sendToComfy(variant.prompt), "queue");
-            if (variant.workflow || variant.prompt) add("View workflow" + suffix, () => showWorkflowGraph(variant, file), "graph");
+            if (variant.workflow || variant.prompt) {
+                let view;
+                const previewButton = add("View workflow" + suffix, () => showWorkflowGraph(view ?? workflowViewData(variant), file), "graph");
+                try {
+                    view = workflowViewData(variant);
+                    const preview = renderWorkflowGraph(view.workflow, view.subgraphs, new WeakMap());
+                    if (preview.localName === "svg") {
+                        const heading = element("span", null, [...previewButton.childNodes]);
+                        preview.setAttribute("aria-hidden", "true");
+                        preview.removeAttribute("aria-label");
+                        previewButton.classList.add("cuw-graph-preview");
+                        previewButton.append(heading, preview);
+                        menu.append(element("p", { className: "cuw-note cuw-graph-preview-caption" }, GRAPH_PREVIEW_CAPTION));
+                    }
+                } catch { /* The full viewer reports invalid workflow data when opened. */ }
+            }
             if (extractModels(variant).length) add("Models and LoRAs" + suffix, () => this.showModels(variant, file), "models");
             if (variant.workflow) add("Save workflow as JSON" + suffix, () => this.save(file, variant.workflow), "download");
             if (variant.prompt) add("Save prompt as JSON" + suffix, () => this.save(file + ".prompt", variant.prompt), "download");

@@ -55,7 +55,7 @@ Hover over a thumbnail to open the [Imagus](https://chromewebstore.google.com/de
 ## Badge actions
 
 - View and copy positive and negative prompts.
-- Open **View workflow** for a zoomable graph with draggable navigation and clickable subgraphs. API prompts use an automatic layout.
+- Click the workflow preview to open a zoomable graph. Click a note to read its full text or a dashed node to open its subgraph. API prompts use an automatic layout.
 - Queue API prompts in ComfyUI with model path matching and confirmation for quantization substitutions.
 - Inspect model and LoRA availability and open model search links.
 - Download workflow and prompt JSON. The browser controls the download folder. Settings can enable copying the suggested filename.
@@ -65,6 +65,15 @@ Hover over a thumbnail to open the [Imagus](https://chromewebstore.google.com/de
     <td align="center">
       <img src="docs/menu.png" alt="Workflow badge action menu"><br>
       <em>Open the badge menu to view prompts, inspect models, or save the workflow.</em>
+    </td>
+  </tr>
+</table>
+
+<table>
+  <tr>
+    <td align="center">
+      <img src="docs/workflow_preview.png" alt="Workflow popup showing notes, model loaders, and dashed subgraph nodes"><br>
+      <em>Click a note to read its full text or a dashed node to open its subgraph.</em>
     </td>
   </tr>
 </table>
