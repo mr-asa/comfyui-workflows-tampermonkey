@@ -55,6 +55,7 @@ Hover over a thumbnail to open the [Imagus](https://chromewebstore.google.com/de
 ## Badge actions
 
 - View and copy positive and negative prompts.
+- Open **View workflow** for a zoomable graph with draggable navigation and clickable subgraphs. API prompts use an automatic layout.
 - Queue API prompts in ComfyUI with model path matching and confirmation for quantization substitutions.
 - Inspect model and LoRA availability and open model search links.
 - Download workflow and prompt JSON. The browser controls the download folder. Settings can enable copying the suggested filename.

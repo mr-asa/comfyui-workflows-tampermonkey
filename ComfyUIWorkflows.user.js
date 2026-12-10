@@ -5,7 +5,7 @@
 // @supportURL   https://github.com/mr-asa/comfyui-workflows-tampermonkey/issues
 // @updateURL    https://raw.githubusercontent.com/mr-asa/comfyui-workflows-tampermonkey/main/ComfyUIWorkflows.user.js
 // @downloadURL  https://raw.githubusercontent.com/mr-asa/comfyui-workflows-tampermonkey/main/ComfyUIWorkflows.user.js
-// @version      0.2.9
+// @version      0.2.13
 // @icon         https://raw.githubusercontent.com/Comfy-Org/ComfyUI_frontend/main/public/assets/favicon.ico
 // @description  Find embedded ComfyUI workflows and prompts in web media, attachments, and code blocks.
 // @match        http://*/*
@@ -43,6 +43,7 @@
 // @connect      127.0.0.1
 // @connect      civitai.com
 // @connect      image.civitai.com
+// @connect      blobs-b2.civitai.com
 // @connect      huggingface.co
 // @connect      google.com
 // @connect      *
@@ -56,7 +57,7 @@
 const DEFAULT_SERVER = "http://127.0.0.1:8188";
 const BADGE_CLASS = "cuw-badge";
 const PNG_SIG = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
-const KEYS = ["workflow", "prompt", "parameters"];
+const KEYS = ["workflow", "prompt", "parameters", "comment"];
 const IMAGE_EXT = /\.(png|webp|jpe?g)$/i;
 const BOX_EXT = /\.(mp4|mov|m4v|m4a)$/i; // ISO base media: walk the boxes to find moov
 const RANGE_EXT = /\.(mp4|webm|mov|mkv|m4v|flac|mp3|ogg|opus|m4a|wav)$/i; // large: never download whole
@@ -372,6 +373,15 @@ function parseParameters(raw) {
     };
 }
 
+function parsePromptComment(raw) {
+    const text = raw?.trim();
+    const prefix = /^Prompt:[ \t]*/i.exec(text || "");
+    if (!prefix) return null;
+    const content = text.slice(prefix[0].length);
+    const settings = /\r?\n(?=(?:ModelName|Seed|AspectRatio|Dimensions|Format|Quality|Workflow|JsonPrompt|Megapixels|Preset):)/i.exec(content);
+    const parameters = parseParameters(settings ? content.slice(0, settings.index) : content);
+    return parameters?.positive ? { ...parameters, raw: text } : null;
+}
 
 async function parsePng(buf) {
     if (!PNG_SIG.every((b, i) => buf[i] === b)) return null;
@@ -407,10 +417,16 @@ async function parsePng(buf) {
         }
         pos = end + 4; // skip CRC
     }
-    const parameters = parseParameters(found.parameters);
-    return found.workflow || found.prompt || parameters
-        ? { variants: [{ workflow: found.workflow, prompt: found.prompt, parameters }] }
-        : null;
+    const embedded = found.comment && scanText(found.comment);
+    const variants = found.workflow || found.prompt
+        ? [{ workflow: found.workflow, prompt: found.prompt }]
+        : embedded?.variants || [];
+    const parameters = parseParameters(found.parameters) ?? parsePromptComment(found.comment);
+    if (parameters) {
+        if (variants.length) variants[0].parameters = parameters;
+        else variants.push({ parameters });
+    }
+    return variants.length ? { variants } : null;
 }
 
 
@@ -433,12 +449,25 @@ GM_addStyle(`${badgeCss}
 }
 .cuw-dialog { position: fixed; inset: 0; margin: auto; width: min(560px, 88vw); max-height: 85vh; padding: 18px; overflow: auto; overscroll-behavior: contain; }
 .cuw-dialog::backdrop { background: #0008; }
+.cuw-dialog.cuw-graph-dialog { box-sizing: border-box; width: 96vw; max-height: 94vh; }
+.cuw-graph { display: block; width: 100%; height: 75vh; background: #222; fill: #ddd; cursor: grab; user-select: none; touch-action: none; }
+.cuw-graph:active { cursor: grabbing; }
+.cuw-graph text { paint-order: stroke; stroke: #000; stroke-width: 3px; pointer-events: none; }
+.cuw-graph :is([data-sub], [data-content]) { cursor: pointer; }
+.cuw-graph-toolbar { margin-bottom: 8px; }
+.cuw-graph-details { margin-bottom: 8px; }
+.cuw-graph-details pre { max-height: 22vh; overflow: auto; margin: 6px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.cuw-graph.has-details { height: 55vh; }
+.cuw-badge.cuw-media-badge { position: fixed; }
+.cuw-badge.cuw-media-badge[hidden] { display: none; }
 .cuw-dialog h2, .cuw-dialog h4 { margin: 0 0 8px; color: inherit; }
 .cuw-dialog h2, .cuw-name { overflow-wrap: anywhere; }
 .cuw-card, .cuw-settings { display: grid; gap: 10px; }
 .cuw-row, .cuw-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .cuw-actions { justify-content: flex-end; margin-top: 12px; }
 .cuw-menu { display: grid; gap: 6px; }
+.cuw-menu button, .cuw-graph-toolbar button { text-align: left; }
+.cuw-action-icon { display: inline-block; width: 16px; height: 16px; margin-right: 8px; vertical-align: -3px; }
 .cuw-dialog button { background: #454854; color: inherit; border: 0; border-radius: 5px; padding: 6px 10px; cursor: pointer; }
 .cuw-dialog button:hover { background: #575b6c; }
 .cuw-dialog input:not([type="checkbox"]), .cuw-dialog textarea {
@@ -480,8 +509,33 @@ function element(tag, props, ...children) {
     return node;
 }
 
-function button(label, action) {
-    return element("button", { type: "button", onClick: action }, label);
+const ACTION_ICONS = {
+    prompts: "M3 4h14v10H8l-5 3V4z M6 8h8 M6 11h5",
+    queue: "M7 4l9 6-9 6z",
+    models: "M3 6l7-3 7 3v8l-7 3-7-3z M3 6l7 3 7-3 M10 9v8",
+    graph: "M3 3h5v5H3z M12 12h5v5h-5z M8 5.5h6.5V12",
+    download: "M10 3v9m-4-4 4 4 4-4 M3 13v4h14v-4",
+    settings: "M8 3h4l.5 2 1.5 1 2-.5 2 3-1.5 1.5v2l1.5 1.5-2 3-2-.5-1.5 1-.5 2H8l-.5-2-1.5-1-2 .5-2-3L3.5 12v-2L2 8.5l2-3L6 6l1.5-1z M12 11a2 2 0 1 0-4 0 2 2 0 1 0 4 0",
+    back: "M8 5l-5 5 5 5 M3 10h14",
+    fit: "M3 7V3h4 M13 3h4v4 M17 13v4h-4 M7 17H3v-4"
+};
+
+function button(label, action, icon) {
+    const control = element("button", { type: "button", onClick: action });
+    if (icon) {
+        const ns = "http://www.w3.org/2000/svg";
+        const svg = document.createElementNS(ns, "svg");
+        const path = document.createElementNS(ns, "path");
+        for (const [key, value] of Object.entries({
+            viewBox: "0 0 20 20", class: "cuw-action-icon", "aria-hidden": "true", fill: "none",
+            stroke: "currentColor", "stroke-width": "1.5", "stroke-linecap": "round", "stroke-linejoin": "round"
+        })) svg.setAttribute(key, value);
+        path.setAttribute("d", ACTION_ICONS[icon]);
+        svg.append(path);
+        control.append(svg);
+    }
+    control.append(label);
+    return control;
 }
 
 function notify(message, { type, timeout = 3500 } = {}) {
@@ -507,6 +561,243 @@ function showDialog(title, content, { confirmText = "Close", cancelText, onConfi
     document.body.append(dialog);
     dialog.showModal();
     return dialog;
+}
+
+// Adapted from the workflow preview in comfyui_utils/gui/index.html.
+function layoutPrompt(prompt) {
+    const entries = Object.entries(prompt || {}).filter(([, node]) => node?.class_type);
+    const positions = new Map(entries.map(([id]) => [id, { column: 0, pending: 0, targets: [] }]));
+    const links = [];
+    for (const [id, node] of entries) {
+        Object.values(node.inputs || {}).forEach((value, slot) => {
+            if (!isLink(value) || !positions.has(String(value[0]))) return;
+            const from = String(value[0]);
+            links.push([0, from, value[1], id, slot]);
+            positions.get(from).targets.push(id);
+            positions.get(id).pending++;
+        });
+    }
+    const ready = [...positions.values()].filter(node => !node.pending);
+    for (const node of ready) {
+        for (const id of node.targets) {
+            const target = positions.get(id);
+            target.column = Math.max(target.column, node.column + 1);
+            if (--target.pending === 0) ready.push(target);
+        }
+    }
+    const rows = [];
+    const nodes = entries.map(([id, node]) => {
+        const { column } = positions.get(id);
+        const y = rows[column] || 0;
+        const height = 20 + 20 * Object.keys(node.inputs || {}).length;
+        rows[column] = y + height + 70;
+        return { id, type: node.class_type, title: node._meta?.title, inputs: node.inputs,
+            pos: [column * 320, y], size: [240, height] };
+    });
+    return { nodes, links };
+}
+
+function workflowNodeContent(node) {
+    const widgets = Object.entries(node.widgets_values || {});
+    if (/^(?:MarkdownNote|Note)$/i.test(node.type)) {
+        const values = widgets.length ? widgets.map(([, value]) => value) : [node.inputs?.text, node.inputs?.markdown];
+        return values.filter(value => typeof value === "string" && value.trim()).join("\n");
+    }
+    const inputs = node.widgets_values == null ? Object.entries(node.inputs || {}) : [];
+    const isModel = (value, key) => typeof value === "string" && value.trim() &&
+        (MODEL_EXT.test(value) || /^(?:(?:ckpt|checkpoint|unet|vae|clip|lora|model|control_net|text_encoder)_name\d*|model_id)$/i.test(key));
+    const models = [];
+    for (const [key, value] of [...widgets, ...inputs]) {
+        if (isModel(value, key)) models.push(value);
+        else if (value && typeof value === "object" && !Array.isArray(value)) {
+            for (const [field, entry] of Object.entries(value)) {
+                if (isModel(entry, field)) models.push(entry);
+            }
+        }
+    }
+    return [...new Set(models)].join("\n");
+}
+
+function renderWorkflowGraph(graph, subgraphs, details) {
+    const svgElement = (tag, attrs, content) => {
+        const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+        for (const [key, value] of Object.entries(attrs)) node.setAttribute(key, value);
+        if (content != null) node.textContent = content;
+        return node;
+    };
+    const number = value => Number.isFinite(Number(value)) ? Number(value) : 0;
+    const bounds = raw => {
+        const [x, y, w, h] = Array.from({ length: 4 }, (_, i) => number(raw?.[i]));
+        return { x, y, w: Math.max(0, w), h: Math.max(0, h) };
+    };
+    const color = (value, fallback) =>
+        typeof value === "string" && CSS.supports("color", value) ? value : fallback;
+    const boxes = new Map();
+    for (const node of graph.nodes || []) {
+        if (!node) continue;
+        const { x, y } = bounds(node.pos);
+        const { x: w, y: h } = bounds(node.size);
+        const folded = node.flags?.collapsed;
+        boxes.set(String(node.id), { node, x, y: y - 30, w: folded ? 140 : w > 0 ? w : 200,
+            h: folded ? 30 : (h > 0 ? h : 60) + 30 });
+    }
+    for (const [id, port, type] of [["-10", graph.inputNode, "inputs"], ["-20", graph.outputNode, "outputs"]]) {
+        if (port?.bounding) boxes.set(id, { node: { type }, ...bounds(port.bounding) });
+    }
+    const groups = (graph.groups || []).filter(group => group?.bounding)
+        .map(group => ({ ...bounds(group.bounding), title: group.title, color: group.color }));
+    if (!boxes.size && !groups.length) return element("p", null, "Nothing to draw");
+
+    let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity;
+    for (const { x, y, w, h } of [...boxes.values(), ...groups]) {
+        left = Math.min(left, x);
+        top = Math.min(top, y);
+        right = Math.max(right, x + w);
+        bottom = Math.max(bottom, y + h);
+    }
+    const svg = svgElement("svg", {
+        class: "cuw-graph", "aria-label": "Workflow graph",
+        viewBox: `${left - 20} ${top - 50} ${right - left + 40} ${bottom - top + 70}`
+    });
+    const label = (x, y, w, title, size) => svgElement("text",
+        { x: x + 8, y: y + size, "font-size": size }, String(title).slice(0, Math.max(3, w / size * 1.9)));
+    for (const { x, y, w, h, color: fill } of groups) {
+        svg.append(svgElement("rect", { x, y, width: w, height: h, fill: color(fill, "#888"), opacity: ".25" }));
+    }
+    for (const link of graph.links || []) {
+        if (!link) continue;
+        const [from, slot, to, into] = Array.isArray(link) ? link.slice(1, 5)
+            : [link.origin_id, link.origin_slot, link.target_id, link.target_slot];
+        const a = boxes.get(String(from)), b = boxes.get(String(to));
+        if (!a || !b) continue;
+        const x1 = a.x + a.w, y1 = a.y + Math.min(a.h, 40 + 20 * number(slot)) - 2;
+        const x2 = b.x, y2 = b.y + Math.min(b.h, 40 + 20 * number(into)) - 2;
+        const bend = Math.max(40, Math.abs(x2 - x1) / 2);
+        svg.append(svgElement("path", {
+            d: `M${x1} ${y1}C${x1 + bend} ${y1} ${x2 - bend} ${y2} ${x2} ${y2}`,
+            fill: "none", stroke: "#9a9a9a", opacity: ".6", "vector-effect": "non-scaling-stroke"
+        }));
+    }
+    for (const { node, x, y, w, h } of boxes.values()) {
+        const sub = subgraphs.get(String(node.type));
+        const title = node.title || sub?.name || node.type || "Node";
+        const content = workflowNodeContent(node);
+        const group = svgElement("g", { opacity: node.mode === 2 ? .35 : node.mode === 4 ? .5 : 1 });
+        const outline = sub ? { stroke: "#ddd", "stroke-width": 2, "stroke-dasharray": "8 6" } : {};
+        if (sub) group.dataset.sub = sub.id;
+        else if (content) {
+            group.dataset.content = "";
+            details.set(group, { title, content });
+        }
+        group.append(svgElement("title", {}, content ? `${title}\n${content}` : title),
+            svgElement("rect", { x, y, width: w, height: h, rx: 8, fill: color(node.bgcolor, "#353535"), ...outline }),
+            svgElement("rect", { x, y, width: w, height: Math.min(h, 30), rx: 8,
+                fill: node.mode === 4 ? "#7a2a7a" : color(node.color, "#555") }),
+            label(x, y, w, title, 18));
+        if (content && h >= 50 && w >= 34) {
+            const columns = Math.max(1, Math.floor((w - 16) / 8.5));
+            const rows = Math.floor((h - 34) / 16);
+            const lines = [];
+            for (const line of content.split(/\r?\n/)) {
+                if (!line) lines.push("");
+                for (let start = 0; start < line.length && lines.length <= rows; start += columns) {
+                    lines.push(line.slice(start, start + columns));
+                }
+                if (lines.length > rows) break;
+            }
+            if (lines.length > rows) lines[rows - 1] = lines[rows - 1].slice(0, -1) + "…";
+            lines.slice(0, rows).forEach((line, i) => {
+                group.append(svgElement("text", { x: x + 8, y: y + 46 + i * 16, "font-size": 13,
+                    fill: "#eee", "xml:space": "preserve", "font-family": "monospace" }, line));
+            });
+        }
+        svg.append(group);
+    }
+    for (const { x, y, w, title } of groups) {
+        let head = y + 34;
+        for (const box of boxes.values()) {
+            if (box.x < x + w && box.x + box.w > x && box.y >= y) head = Math.min(head, box.y);
+        }
+        svg.append(label(x, head - 30, w, title || "", 24));
+    }
+    return svg;
+}
+
+function showWorkflowGraph(variant, filename) {
+    const saved = variant.workflow ? parseJson(variant.workflow) : null;
+    const editorLayout = Array.isArray(saved?.nodes) && (saved.nodes.length || !variant.prompt);
+    const workflow = editorLayout ? saved : layoutPrompt(parseJson(variant.prompt));
+    const subgraphs = new Map((workflow.definitions?.subgraphs || []).filter(Boolean).map(sub => [String(sub.id), sub]));
+    const canvas = element("div");
+    const details = element("section", { className: "cuw-graph-details", hidden: true });
+    const info = element("span", { className: "cuw-note" });
+    const back = button("Back to the whole workflow", () => draw(workflow), "back");
+    const fit = button("Fit graph", () => draw(current), "fit");
+    const toolbar = element("div", { className: "cuw-row cuw-graph-toolbar" }, back, fit, info);
+    let current = workflow;
+    const draw = graph => {
+        current = graph;
+        back.hidden = graph === workflow;
+        info.textContent = [graph.name, editorLayout ? "" : "API prompt · automatic layout",
+            "Scroll to zoom · Drag to pan", subgraphs.size ? "Click a dashed node to open its subgraph" : "",
+            graph.nodes?.some(node => node && workflowNodeContent(node)) ? "Click a note or loader to read the full text" : ""].filter(Boolean).join(" · ");
+        const nodeDetails = new WeakMap();
+        details.hidden = true;
+        const svg = renderWorkflowGraph(graph, subgraphs, nodeDetails);
+        canvas.replaceChildren(svg);
+        fit.disabled = !svg.viewBox;
+        if (!svg.viewBox) return;
+        const view = svg.viewBox.baseVal;
+        const initialWidth = view.width;
+        const point = event => new DOMPoint(event.clientX, event.clientY).matrixTransform(svg.getScreenCTM().inverse());
+        svg.addEventListener("wheel", event => {
+            event.preventDefault();
+            const scale = event.deltaY > 0 ? 1.2 : 1 / 1.2;
+            if (view.width * scale < initialWidth / 100 || view.width * scale > initialWidth * 10) return;
+            const p = point(event);
+            view.x = p.x - (p.x - view.x) * scale;
+            view.y = p.y - (p.y - view.y) * scale;
+            view.width *= scale;
+            view.height *= scale;
+        }, { passive: false });
+        let drag;
+        svg.addEventListener("pointerdown", event => {
+            if (!event.isPrimary || event.button !== 0) return;
+            drag = { id: event.pointerId, x: event.clientX, y: event.clientY, point: point(event),
+                node: event.target.closest("[data-sub], [data-content]"), moved: false };
+            svg.setPointerCapture(event.pointerId);
+        });
+        svg.addEventListener("pointermove", event => {
+            if (drag?.id !== event.pointerId) return;
+            drag.moved ||= Math.hypot(event.clientX - drag.x, event.clientY - drag.y) > 3;
+            if (!drag.moved) return;
+            const p = point(event);
+            view.x += drag.point.x - p.x;
+            view.y += drag.point.y - p.y;
+        });
+        svg.addEventListener("pointerup", event => {
+            if (drag?.id !== event.pointerId) return;
+            const node = !drag.moved && drag.node;
+            drag = null;
+            const sub = node && subgraphs.get(node.dataset.sub);
+            if (sub) draw(sub);
+            const data = node && nodeDetails.get(node);
+            if (data) {
+                details.replaceChildren(
+                    element("div", { className: "cuw-row" }, element("strong", { className: "cuw-name" }, data.title),
+                        button("Hide details", () => {
+                            details.hidden = true;
+                            svg.classList.remove("has-details");
+                        })),
+                    element("pre", { tabIndex: 0 }, data.content));
+                details.hidden = false;
+                svg.classList.add("has-details");
+            }
+        });
+        svg.addEventListener("lostpointercapture", () => { drag = null; });
+    };
+    draw(workflow);
+    showDialog(`Workflow: ${filename}`, element("div", null, toolbar, details, canvas)).classList.add("cuw-graph-dialog");
 }
 
 function request(url, { method = "GET", headers, body, maxBytes, partial = false } = {}) {
@@ -593,6 +884,46 @@ class ComfyUIWorkflow {
     checked = new WeakMap();
     scanTimer = null;
     imagusRoots = new WeakSet();
+    mediaBadges = new Map();
+    mediaBadgeFrame = 0;
+
+    trackMediaBadge(media, badge) {
+        this.mediaBadges.set(badge, media);
+        if (this.mediaBadgeFrame) return;
+        const update = () => {
+            for (const [badge, media] of this.mediaBadges) {
+                if (!media.isConnected || !badge.isConnected) {
+                    badge.remove();
+                    this.mediaBadges.delete(badge);
+                    continue;
+                }
+                const rect = media.getBoundingClientRect();
+                const style = getComputedStyle(media);
+                const visible = rect.width >= 24 && rect.height >= 24 && rect.bottom > 0 &&
+                    rect.right > 0 && rect.top < innerHeight && rect.left < innerWidth && style.visibility === "visible";
+                badge.hidden = !visible;
+                if (!visible) continue;
+                let { left, top, width, height } = rect;
+                const intrinsicWidth = media.naturalWidth || media.videoWidth;
+                const intrinsicHeight = media.naturalHeight || media.videoHeight;
+                if (intrinsicWidth && intrinsicHeight && ["contain", "scale-down"].includes(style.objectFit)) {
+                    const scale = Math.min(width / intrinsicWidth, height / intrinsicHeight,
+                        style.objectFit === "scale-down" ? 1 : Infinity);
+                    const [x, y] = style.objectPosition.split(" ");
+                    const alignment = value => value?.endsWith("%") ? parseFloat(value) / 100 : .5;
+                    left += (width - intrinsicWidth * scale) * alignment(x);
+                    top += (height - intrinsicHeight * scale) * alignment(y);
+                    width = intrinsicWidth * scale;
+                    height = intrinsicHeight * scale;
+                }
+                const offset = (length, fraction) => Math.min(length - 24, Math.max(0, length * fraction - 12));
+                badge.style.left = `${left + offset(width, this.settings.x)}px`;
+                badge.style.top = `${top + offset(height, this.settings.y)}px`;
+            }
+            this.mediaBadgeFrame = this.mediaBadges.size ? requestAnimationFrame(update) : 0;
+        };
+        this.mediaBadgeFrame = requestAnimationFrame(update);
+    }
 
     get server() {
         return this.settings.server;
@@ -675,10 +1006,15 @@ class ComfyUIWorkflow {
         const data = isCode ? (/"nodes"|"class_type"/.test(source) && scanText(source)) : await this.getMeta(source, el.localName);
         if (!data || !el.isConnected || this.checked.get(el) !== state) return;
 
+        const anchorToMedia = !isCode && /^(?:www\.)?civitai\.(?:red|com)$/.test(location.hostname) &&
+            /^\/images\/\d+\/?$/.test(location.pathname) && el.matches("img, video") && !el.closest("#imagus-popup") &&
+            el.getRootNode() === document && document.body.contains(el);
         const host = isCode ? el.closest("pre") ?? el
             : el.matches("a") ? el.parentElement : el.closest("a, picture")?.parentElement ?? el.parentElement;
-        if (!host || [...host.children].some(child => child.classList.contains(BADGE_CLASS) && child.dataset.source === source)) return;
-        if (getComputedStyle(host).position === "static") host.style.position = "relative";
+        if (!anchorToMedia) {
+            if (!host || [...host.children].some(child => child.classList.contains(BADGE_CLASS) && child.dataset.source === source)) return;
+            if (getComputedStyle(host).position === "static") host.style.position = "relative";
+        }
         const label = data.variants.some(v => v.workflow) ? "WF" : "P";
         const title = label === "WF" ? "ComfyUI workflow actions" : "ComfyUI prompt actions";
         const open = event => {
@@ -690,7 +1026,14 @@ class ComfyUIWorkflow {
         badge.dataset.source = isCode ? "" : source;
         badge.addEventListener("contextmenu", open);
         state.badge = badge;
-        host.append(badge);
+        if (anchorToMedia) {
+            badge.classList.add("cuw-media-badge");
+            badge.hidden = true;
+            document.body.append(badge);
+            this.trackMediaBadge(el, badge);
+        } else {
+            host.append(badge);
+        }
     }
 
     showSettings() {
@@ -753,10 +1096,10 @@ class ComfyUIWorkflow {
         let base = filename.replace(/\.[a-z0-9]+$/i, "");
         try { base = decodeURIComponent(base); } catch { /* keep the encoded name */ }
         const menu = element("div", { className: "cuw-menu" });
-        const add = (label, action) => menu.append(button(label, () => {
+        const add = (label, action, icon) => menu.append(button(label, () => {
             dialog.close();
             Promise.resolve().then(action).catch(error => notify(error.message, { type: "error" }));
-        }));
+        }, icon));
         variants.forEach((variant, i) => {
             const suffix = variants.length > 1 ? ` #${i + 1}` : "";
             const file = variants.length > 1 ? `${base}_${i + 1}` : base;
@@ -764,14 +1107,15 @@ class ComfyUIWorkflow {
             const positive = extracted.positive || variant.parameters?.positive;
             const negative = extracted.negative || variant.parameters?.negative;
             if (positive || negative || variant.parameters) {
-                add("Prompts" + suffix, () => this.showPrompts({ positive, negative, parameters: variant.parameters?.raw }, file));
+                add("Prompts" + suffix, () => this.showPrompts({ positive, negative, parameters: variant.parameters?.raw }, file), "prompts");
             }
-            if (variant.prompt) add("Queue in ComfyUI" + suffix, () => this.sendToComfy(variant.prompt));
-            if (extractModels(variant).length) add("Models and LoRAs" + suffix, () => this.showModels(variant, file));
-            if (variant.workflow) add("Save workflow as JSON" + suffix, () => this.save(file, variant.workflow));
-            if (variant.prompt) add("Save prompt as JSON" + suffix, () => this.save(file + ".prompt", variant.prompt));
+            if (variant.prompt) add("Queue in ComfyUI" + suffix, () => this.sendToComfy(variant.prompt), "queue");
+            if (variant.workflow || variant.prompt) add("View workflow" + suffix, () => showWorkflowGraph(variant, file), "graph");
+            if (extractModels(variant).length) add("Models and LoRAs" + suffix, () => this.showModels(variant, file), "models");
+            if (variant.workflow) add("Save workflow as JSON" + suffix, () => this.save(file, variant.workflow), "download");
+            if (variant.prompt) add("Save prompt as JSON" + suffix, () => this.save(file + ".prompt", variant.prompt), "download");
         });
-        add("Settings", () => this.showSettings());
+        add("Settings", () => this.showSettings(), "settings");
         const dialog = showDialog(base, menu);
     }
 
@@ -1003,7 +1347,8 @@ class ComfyUIWorkflow {
             if (/\.(m3u8|mpd)$/i.test(url.pathname)) return null;
             const supported = [IMAGE_EXT, RANGE_EXT, JSON_EXT].some(ext => ext.test(url.pathname));
             const extensionlessMedia = ["img", "audio", "video"].includes(kind) && !/\.[a-z0-9]+$/i.test(url.pathname);
-            if (!supported && !extensionlessMedia) return null;
+            const civitaiOriginal = url.hostname === "blobs-b2.civitai.com" && /^\/file\/blobs-managed-public\/[\w-]+$/.test(url.pathname);
+            if (!supported && !extensionlessMedia && !civitaiOriginal) return null;
             url.hash = "";
             return url.href;
         } catch {
